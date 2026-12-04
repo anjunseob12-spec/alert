@@ -2,38 +2,114 @@ name: KOSPI200 KOSDAQ200 스마트 알림
 
 on:
   schedule:
-    - cron: "7,23,39,53 0 * * 1-5"
-    - cron: "4,19,34,49 1-5 * * 1-5"
-    - cron: "4,19,37,51 6 * * 1-5"
-    - cron: "41 7 * * 1-5"
+    # 모든 시각은 UTC (KST = UTC+9). 정각·30분은 GitHub 스케줄 혼잡 구간이라 피함.
+    - cron: "7,23,39,53 0 * * 1-5"         # KST 09:07 09:23 09:39 09:53
+    - cron: "4,19,34,49 1-5 * * 1-5"       # KST 10:04 ~ 14:49 (15분 간격)
+    - cron: "4,12,19,27,37,51 6 * * 1-5"   # KST 15:04 15:12 15:19 15:27 | 15:37 15:51 (마감 처리)
+    - cron: "41 7 * * 1-5"                 # KST 16:41 마감 처리 재시도
+    - cron: "11 8 * * 1-5"                 # KST 17:11 최종 백업 (배치 캐치업 한도 17:30)
   workflow_dispatch:
 
 concurrency:
   group: stock-alert-bot
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # 대기열에서 늦게 시작한 실행도 '트리거 시점 SHA'가 아니라 브랜치 최신 커밋(직전 실행이 푸시한 상태 파일)을 받도록 ref 명시
+      - name: Checkout (branch tip)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py311-v14
+
       - name: Install dependencies
-        run: pip install -U requests pandas finance-datareader
+        run: |
+          python -m pip install --retries 5 --timeout 30 \
+            "requests>=2.31,<3" \
+            "pandas>=2.2,<3" \
+            "finance-datareader>=0.9.90,<0.10"
+          python -c "import pandas, requests; print('pandas', pandas.__version__, '| requests', requests.__version__)"
+
       - name: Run smart alert bot
+        timeout-minutes: 30
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python bot_actions.py
+
+      # 봇 단계가 실패·타임아웃해도 이미 발송된 알림의 상태는 반드시 커밋 (중복 @everyone 방지)
       - name: Commit state and history
+        if: always()
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          FILES=()
           for f in alert_state.json signal_history.csv volume_curve_history.csv; do
-            [ -f "$f" ] && git add "$f"
+            if [ -f "$f" ]; then FILES+=("$f"); fi
           done
-          git diff --staged --quiet || git commit -m "chore: update alert state"
-          git push
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "커밋할 상태 파일 없음"
+            exit 0
+          fi
+          git add -- "${FILES[@]}"
+          if git diff --staged --quiet; then
+            echo "상태 변경 없음"
+            exit 0
+          fi
+          git commit -m "chore: update alert state ($(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M') KST)"
+          BRANCH="${GITHUB_REF_NAME}"
+          BACKUP_DIR="$(mktemp -d)"
+          cp -- "${FILES[@]}" "$BACKUP_DIR/"
+          for i in 1 2 3 4 5; do
+            if git push origin "HEAD:${BRANCH}"; then
+              echo "push 성공"
+              exit 0
+            fi
+            echo "push 거절(non-fast-forward 등) → 원격 최신 커밋 위에 봇 상태 파일만 다시 적용 (${i}/5)"
+            sleep $(( i * 3 ))
+            git fetch --depth=1 origin "${BRANCH}"
+            git reset --hard "origin/${BRANCH}"
+            for f in "${FILES[@]}"; do
+              cp -- "$BACKUP_DIR/$(basename "$f")" "$f"
+            done
+            git add -- "${FILES[@]}"
+            if git diff --staged --quiet; then
+              echo "원격과 동일 → 종료"
+              exit 0
+            fi
+            git commit -m "chore: update alert state (rebased, $(TZ=Asia/Seoul date '+%H:%M') KST)"
+          done
+          echo "push 5회 연속 실패"
+          exit 1
+
+      - name: Notify failure to Discord
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -sS -m 15 -H "Content-Type: application/json" \
+            -d "{\"content\":\"⚠️ 스마트 알림 봇 워크플로 실패 — 로그 확인: ${RUN_URL}\",\"allowed_mentions\":{\"parse\":[]}}" \
+            "${DISCORD_WEBHOOK_URL}" || true
