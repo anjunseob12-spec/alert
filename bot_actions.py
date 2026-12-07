@@ -1,20 +1,13 @@
 """
-[코스피 · 코스닥 시총 상위 200 올인원 스마트 알림 봇 (bot_actions.py - v14.0)]
+[코스피 · 코스닥 시총 상위 200 올인원 스마트 알림 봇 (bot_actions.py - v14.2.2)]
 - 유니버스: 코스피 시총 상위 200 + 코스닥 시총 상위 200 (보통주 400종목 + 기존 감시종목 추적 유지)
-- 주요 반영 (v14.0 · 정밀 코드 감사 반영):
-  1. GitHub Actions 지연 대비: BATCH_6(오후)·BATCH_7을 마감 후 캐치업(확정 종가 기준) 발송,
-     후속 시나리오(#4·#6·#7) 종가 무효화 점검을 마감 실행에서도 수행
-  2. 마감 처리(BATCH_8 브리핑·성과 CSV·거래량 곡선)는 시세 커버리지 검증 통과 시에만 1회 확정
-  3. RS 라인을 날짜 정렬 기반으로 재계산(정확히 직전 120거래일 비교, 10일 선행 신고가 창 고정)
-  4. 장중 거래량 곡선: 실제 관측 시각 보간 + 커버리지 정규화(Σ거래량/Σ20일평균)로 부분 실패 왜곡 제거,
-     RVOL 경과비율은 '시세 수집 시각' 기준으로 계산
-  5. 수정주가(분할·병합·감자·권리락) 감지: 역사적 저점 기준 종가 검증 + 가격 기준 불일치 시 fchart 일봉으로 재계산,
-     HIST_LOW_REFRESH_DAYS 설정 실제 반영
-  6. 신규상장(140봉 미만) 종목도 급락·거래량 기본 경보는 발송(라이트 기준선)
-  7. 네이버 호출 재시도·백오프·2차 재수집, FDR 실패/지연 시 fchart 일봉 자동 폴백, 휴장/조회실패 구분
-  8. signal_history.csv 원자적 저장 + D+1/D+5·최고/최저·결과를 일봉으로 정확히 백필 재계산
-  9. 디스코드 임베드 6000자/필드 1024자 자동 맞춤, 429 Retry-After·5xx 재시도, 발송 직후 상태 체크포인트 저장
- 10. 종목별 예외 격리(한 종목 데이터 오류가 전체 스캔을 중단시키지 않음), 상태 스키마 검증·쿨다운 정리
+- 주요 반영 (v14.2.2):
+  1. 성과 집계 손절 기준 통일: 카드가 '당일 저가 이탈'인 신호(NEW_1, NEW_6T)만 장중 저가 판정(진입일 추가 저가 이탈 포함),
+     나머지(#2·#3·#4T·#5·#7T)는 진입일 종가 포함 '종가 기준' 손절 판정 + 돌파선 손절폭(-1.5%, 최대 -7%) 현실화
+  2. 마감 CSV 동기화 대상을 종가 진입 시그널(#2·#3)로 한정(#1·#5 카드 손절·목표가 보존), 종가 재검증 탈락 건은 CANCELLED_CLOSE 제외
+  3. 장중 및 마감 브리핑 모두 이중 돌파(#2+#3) 손절·목표가 통일 + 손절가 계산 기준 문구 명확화
+  4. #6T·#7T 트리거를 09:30 이후 + 현재가(c) 기준 돌파로 변경(장초반 RVOL 튐·윗꼬리 오발동 차단)
+  5. 마감 브리핑 돌파선 이격 10% 초과 감점, 10건 미만 '⚠️표본부족' 표기
 """
 
 import os
@@ -37,8 +30,13 @@ KST = timezone(timedelta(hours=9))
 STATE_FILE = "alert_state.json"
 CSV_FILE = "signal_history.csv"
 VOL_CURVE_FILE = "volume_curve_history.csv"
-CURRENT_VERSION = 14
+CURRENT_VERSION = 16
 VOL_CURVE_FORMAT = "2"
+
+# 카드가 '당일 저가 이탈'인 신호만 장중 저가로 손절 판정 (그 외는 종가 기준 판정)
+INTRADAY_STOP_SIGS = {"NEW_1", "NEW_6T"}
+# 마감 종가 확정 후 진입이 확정되는 시그널 (마감 브리핑 때 종가로 entry_price 동기화)
+CLOSE_ENTRY_SIGS = {"NEW_2", "NEW_3"}
 
 CSV_HEADERS = [
     "date", "code", "name", "market", "sig_id", "sig_label",
@@ -88,7 +86,6 @@ CONFIG = {
     "COOLDOWN_TRADING_DAYS": 5,
     "HIST_LOW_REFRESH_DAYS": 7,
     "MAX_INDIVIDUAL_BASIC_ALERTS": 4,
-    # ---- v14 신규(기존 하드코딩 값 이관 포함) ----
     "MIN_HIST_BARS": 140,                      # 120일선 20일 기울기(ma120_20)에 최소 139봉 필요
     "LITE_MIN_BARS_FOR_RVOL": 20,              # 신규상장 라이트 기준선에서 RVOL 계산 최소 봉수
     "PRICE_BASIS_MISMATCH_PCT": 3.0,           # FDR 전일종가 vs 네이버 전일종가 괴리 허용치(초과 시 수정주가 의심)
@@ -181,6 +178,21 @@ def _code_bucket(code):
         return sum(ord(ch) for ch in code)
 
 
+def _calc_breakout_stop(c, line_price):
+    """돌파 시그널 손절가: 종가 기준 돌파선(-1.5%) 이탈 기준, 과도한 이격 시 최대 -7% 제한"""
+    return max(line_price * 0.985, c * 0.93)
+
+
+def _calc_breakout_target(c, stop_p, hh120, hh240):
+    """돌파 시그널 목표가: 120일 고점이 가까우면 240일 고점 또는 +15%로 확장"""
+    min_target = max(c * 1.08, c + max(0.0, c - stop_p) * 1.5)
+    if hh120 >= min_target:
+        return hh120
+    if hh240 >= min_target:
+        return hh240
+    return max(hh240, c * 1.15)
+
+
 def get_session_schedule(date_str):
     open_hhmm, close_hhmm = SPECIAL_SESSIONS.get(date_str, (900, 1530))
     open_h, open_m = divmod(open_hhmm, 100)
@@ -245,7 +257,6 @@ def _sanitize_state(state):
         if k not in state or not isinstance(state[k], type(v)):
             state[k] = v
 
-    # active_setups: 구버전 스키마(필드 누락) 항목이 KeyError로 전체 실행을 죽이지 않도록 검증
     clean_setups = {}
     for _, st in state["active_setups"].items():
         if not isinstance(st, dict):
@@ -270,14 +281,12 @@ def _sanitize_state(state):
         clean_setups[f"{item['code']}:{item['sig_id']}"] = item
     state["active_setups"] = clean_setups
 
-    # volume_curve_log: v14 포맷({HHMM: {v, b, n}})만 유지 (v13 포맷은 버킷 시각 오차가 있어 폐기)
     vlog = {}
     for k, rec in state["volume_curve_log"].items():
         if isinstance(rec, dict) and str(k).isdigit() and _fnum(rec.get("v")) > 0 and _fnum(rec.get("b")) > 0:
             vlog[str(k)] = {"v": _fnum(rec["v"]), "b": _fnum(rec["b"]), "n": int(_fnum(rec.get("n")))}
     state["volume_curve_log"] = vlog
 
-    # 쿨다운 무한 누적 방지 + 소스 강제(fchart) 기록은 20일 후 만료(FDR 수정주가 반영 대기)
     try:
         base_dt = datetime.strptime(state["date"], "%Y-%m-%d")
         cutoff = (base_dt - timedelta(days=CONFIG["COOLDOWN_PRUNE_DAYS"])).strftime("%Y-%m-%d")
@@ -376,7 +385,7 @@ def commit_cooldown(state, code, sig_key):
     state["cooldowns"][f"{code}:{sig_key}"] = state["date"]
 
 
-def record_today_signal(state, code, name, market_type, sig_id, sig_label, entry_price, stop_price, target_price, buy_zone):
+def record_today_signal(state, code, name, market_type, sig_id, sig_label, entry_price, stop_price, target_price, buy_zone, log_csv=True):
     entry = state["today_signals"].setdefault(code, {
         "name": name,
         "market": market_type,
@@ -389,17 +398,18 @@ def record_today_signal(state, code, name, market_type, sig_id, sig_label, entry
         "target": float(target_price),
         "buy_zone": buy_zone,
     }
-    append_signal_csv(
-        date_str=state["date"],
-        code=code,
-        name=name,
-        market=market_type,
-        sig_id=sig_id,
-        sig_label=sig_label,
-        entry_price=entry_price,
-        stop_price=stop_price,
-        target_price=target_price,
-    )
+    if log_csv:
+        append_signal_csv(
+            date_str=state["date"],
+            code=code,
+            name=name,
+            market=market_type,
+            sig_id=sig_id,
+            sig_label=sig_label,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            target_price=target_price,
+        )
 
 
 def register_active_setup(state, code, name, market_type, sig_id, sig_label, setup_high, setup_low, setup_hh120, stop_price, target_price):
@@ -423,7 +433,6 @@ def register_active_setup(state, code, name, market_type, sig_id, sig_label, set
 # CSV (원자적 저장 · 성과 백필)
 # ======================================================================
 def _read_csv_rows(path):
-    """읽기 실패 시 예외를 그대로 올린다 (빈 목록으로 덮어써 히스토리가 날아가는 사고 방지)."""
     if not os.path.exists(path):
         return []
     with open(path, "r", newline="", encoding="utf-8-sig") as f:
@@ -447,12 +456,13 @@ def ensure_csv_exists():
 
 
 def _csv_row_final(r, state):
+    if r.get("outcome") == "CANCELLED_CLOSE":
+        return True
     elapsed = int(_safe_float(r.get("days_elapsed")))
     if elapsed < 5:
         return False
     if str(r.get("d5_ret", "")).strip() != "":
         return True
-    # D+5 봉이 거래정지 등으로 끝내 없으면 10거래일 경과 후 종료 처리
     return get_trading_day_diff(state, r.get("date", ""), state["date"]) >= 10
 
 
@@ -497,30 +507,42 @@ def append_signal_csv(date_str, code, name, market, sig_id, sig_label, entry_pri
         print(f"signal_history.csv 기록 실패({code}/{sig_id}): {e}")
 
 
-def sync_closing_csv_targets(date_str, validated_map):
-    if not validated_map or not os.path.exists(CSV_FILE):
+def sync_closing_csv_targets(date_str, validated_map, live_snapshots):
+    """장 마감 재검증 결과를 CSV에 반영: 종가 진입 신호(#2·#3)만 종가/손절/목표 동기화, 탈락 시 CANCELLED_CLOSE 처리."""
+    if not os.path.exists(CSV_FILE):
         return
     try:
         rows = _read_csv_rows(CSV_FILE)
         changed = False
         for r in rows:
-            if r.get("date") != date_str:
+            if r.get("date") != date_str or r.get("outcome") == "CANCELLED_CLOSE":
+                continue
+            sig_id = r.get("sig_id")
+            if sig_id not in CLOSE_ENTRY_SIGS:   # #1·#5 등은 카드에 적힌 값 유지
                 continue
             code = _norm_code(r.get("code", ""))
-            sig_id = r.get("sig_id")
+            snap = live_snapshots.get(code)
             if code in validated_map and sig_id in validated_map[code]:
                 meta = validated_map[code][sig_id]
                 r["stop_price"] = round(float(meta["stop"]), 2)
                 r["target_price"] = round(float(meta["target"]), 2)
+                if snap:
+                    ep = round(float(snap["c"]), 2)
+                    r["entry_price"] = ep
+                    r["max_high"] = ep
+                    r["min_low"] = ep
+                changed = True
+            elif snap:
+                r["outcome"] = "CANCELLED_CLOSE"
                 changed = True
         if changed:
             _write_csv_atomic(CSV_FILE, CSV_HEADERS, rows)
     except Exception as e:
-        print(f"CSV 마감 목표가 동기화 실패: {e}")
+        print(f"CSV 마감 동기화 실패: {e}")
 
 
 def update_signal_csv_performance(state, live_snapshots):
-    """마감 확정 시 1회: D+1~D+5 일봉으로 최고/최저·손절/목표 도달 순서·D+1/D+5 수익률을 재계산(누락일 자동 백필)."""
+    """마감 확정 시 1회: 카드 손절 기준(장중 저가 vs 종가 기준)에 맞춰 D+1~D+5 성과를 재계산."""
     try:
         rows = _read_csv_rows(CSV_FILE)
     except Exception as e:
@@ -544,7 +566,7 @@ def update_signal_csv_performance(state, live_snapshots):
     def _job(item):
         cd, start = item
         try:
-            need_hist = any(d < today for d in t_dates if d > start)
+            need_hist = any(d < today for d in t_dates if d >= start)
             if not need_hist:
                 return cd, {}
             df, _src = _fetch_daily_ohlcv(cd, start_date=start, today_str=today, require_last=prev_td)
@@ -567,7 +589,7 @@ def update_signal_csv_performance(state, live_snapshots):
         cd = _norm_code(r["code"])
         hist_bars = bars_by_code.get(cd)
         if hist_bars is None:
-            continue  # 조회 실패: 기존 값 유지 (다음 마감 때 재시도)
+            continue
         sig_date = r["date"]
         seq = [d for d in t_dates if sig_date < d <= today][:5]
         if not seq:
@@ -583,9 +605,19 @@ def update_signal_csv_performance(state, live_snapshots):
         if entry_p <= 0:
             continue
 
+        close_basis = r.get("sig_id", "") not in INTRADAY_STOP_SIGS
         max_h, min_l = entry_p, entry_p
         outcome = "OPEN"
         d1, d5 = "", ""
+
+        # 진입일 손절 판정: 종가 기준은 종가 이탈(<=), 장중 저가 기준(#1·#6T)은 진입 후 저가 갱신(<) 시 판정
+        b0 = bars.get(sig_date)
+        if b0 and stop_p > 0:
+            if close_basis and b0[3] <= stop_p:
+                outcome = "STOP_HIT"
+            elif not close_basis and b0[2] < stop_p:   # 같은 값은 진입 전 저가라서 제외
+                outcome = "STOP_HIT"
+
         for k, d in enumerate(seq, 1):
             b = bars.get(d)
             if not b:
@@ -594,19 +626,25 @@ def update_signal_csv_performance(state, live_snapshots):
             max_h = max(max_h, bh)
             min_l = min(min_l, bl)
             if outcome == "OPEN":
-                hit_stop = stop_p > 0 and bl <= stop_p
                 hit_target = target_p > 0 and bh >= target_p
-                if hit_stop and hit_target:
-                    if bo <= stop_p:
-                        outcome = "STOP_HIT"
-                    elif bo >= target_p:
+                if close_basis:
+                    if hit_target:
                         outcome = "TARGET_HIT"
-                    else:
-                        outcome = "BOTH_HIT"
-                elif hit_stop:
-                    outcome = "STOP_HIT"
-                elif hit_target:
-                    outcome = "TARGET_HIT"
+                    elif stop_p > 0 and bc <= stop_p:
+                        outcome = "STOP_HIT"
+                else:
+                    hit_stop = stop_p > 0 and bl <= stop_p
+                    if hit_stop and hit_target:
+                        if bo <= stop_p:
+                            outcome = "STOP_HIT"
+                        elif bo >= target_p:
+                            outcome = "TARGET_HIT"
+                        else:
+                            outcome = "BOTH_HIT"
+                    elif hit_stop:
+                        outcome = "STOP_HIT"
+                    elif hit_target:
+                        outcome = "TARGET_HIT"
             ret = round(((bc / entry_p) - 1.0) * 100.0, 2)
             if k == 1:
                 d1 = ret
@@ -627,7 +665,7 @@ def update_signal_csv_performance(state, live_snapshots):
         }
         for key, val in new_vals.items():
             if key in ("d1_ret", "d5_ret") and val == "" and str(r.get(key, "")).strip() != "":
-                continue  # 데이터 결측으로 기존 확정값을 지우지 않음
+                continue
             if str(r.get(key, "")) != str(val):
                 r[key] = val
                 changed = True
@@ -646,7 +684,11 @@ def build_weekly_performance_summary(max_chars=1500):
         rows = _read_csv_rows(CSV_FILE)
     except Exception:
         return ""
-    aged = [r for r in rows if int(_safe_float(r.get("days_elapsed"))) >= 1]
+    aged = [
+        r for r in rows
+        if int(_safe_float(r.get("days_elapsed"))) >= 1
+        and r.get("outcome") != "CANCELLED_CLOSE"
+    ]
     if not aged:
         return ""
 
@@ -674,7 +716,8 @@ def build_weekly_performance_summary(max_chars=1500):
         denom = g["closed"] if g["closed"] > 0 else g["cnt"]
         t_rate = (g["target"] / denom) * 100.0
         s_rate = (g["stop"] / denom) * 100.0
-        line = f"• `{label}` ({g['cnt']}건/종료{g['closed']}): D+1 `{d1_avg}` | D+5 `{d5_avg}` | 목표 `{t_rate:.0f}%` / 손절 `{s_rate:.0f}%`"
+        low_sample = " ⚠️표본부족" if g["cnt"] < 10 else ""
+        line = f"• `{label}` ({g['cnt']}건/종료{g['closed']}{low_sample}): D+1 `{d1_avg}` | D+5 `{d5_avg}` | 목표 `{t_rate:.0f}%` / 손절 `{s_rate:.0f}%`"
         if sum(len(x) + 1 for x in lines) + len(line) > max_chars:
             lines.append("• …(이하 생략)")
             break
@@ -701,7 +744,6 @@ def _interp_curve(points, x):
 
 
 def save_daily_volume_curve(date_str, curve_log, final_v, final_b):
-    """버킷 비율 = (Σv_t/Σavg20_t) / (Σv_close/Σavg20_close) → 수집 실패 종목 수가 달라도 왜곡이 상쇄된다."""
     if final_v <= 0 or final_b <= 0 or not curve_log:
         return False
     final_norm = final_v / final_b
@@ -763,7 +805,6 @@ def _load_empirical_volume_curve():
 
 
 def get_market_elapsed_ratio(sched, at_dt, empirical_curve=None):
-    """시세 수집 시각(at_dt) 기준 장중 누적 거래량 진행률."""
     hhmm = at_dt.hour * 100 + at_dt.minute
     if hhmm >= sched["close_hhmm"]:
         return 1.0
@@ -792,7 +833,6 @@ def _clip(s, limit):
 
 
 def _fit_embed(embed):
-    """디스코드 제한: title 256 / description 4096 / field name 256·value 1024 / 필드 25개 / 임베드 총 6000자."""
     embed["title"] = _clip(embed.get("title", ""), 256)
     embed["description"] = _clip(embed.get("description", ""), 4096)
     if embed.get("author"):
@@ -917,7 +957,6 @@ def _session(kind):
 
 
 def _http_get(url, kind="pc", timeout=8, retries=3):
-    """정상 응답(2xx·404 등)은 Response, 네트워크 오류·403·429·5xx가 반복되면 None."""
     for attempt in range(retries):
         try:
             res = _session(kind).get(url, timeout=timeout)
@@ -934,7 +973,6 @@ def _http_get(url, kind="pc", timeout=8, retries=3):
 
 
 def _parallel_fetch(fn, items, workers):
-    """fn(item) -> (key, value|None, retryable). 재시도 대상은 쉬었다가 저병렬로 한 번 더 수집."""
     results, retry = {}, []
     if not items:
         return results, []
@@ -943,7 +981,7 @@ def _parallel_fetch(fn, items, workers):
         try:
             return fn(item)
         except Exception:
-            return item, None, True  # 예상 못 한 응답 형식 등: 한 종목 오류가 전체 수집을 죽이지 않게 격리
+            return item, None, True
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for key, val, retryable in ex.map(_safe, items):
@@ -980,7 +1018,6 @@ def _parse_fchart_items(text):
 
 
 def _fetch_fchart_bars(symbol, count, timeout=8, retries=3):
-    """[(date, o, h, l, c, v), ...] / 네트워크 실패 시 None / 데이터 없음 시 []"""
     res = _http_get(FCHART_URL.format(sym=symbol, cnt=int(count)), kind="pc", timeout=timeout, retries=retries)
     if res is None:
         return None
@@ -997,7 +1034,7 @@ def fetch_naver_intraday_quotes(codes, today_str):
         if bars is None:
             return cd, None, True
         if not bars or bars[-1][0] != today_str:
-            return cd, None, False  # 당일 체결 없음(거래정지 등)
+            return cd, None, False
         _, o, h, l, c, v = bars[-1]
         if c <= 0:
             return cd, None, False
@@ -1019,7 +1056,6 @@ def fetch_naver_intraday_quotes(codes, today_str):
 
 
 def fetch_naver_basic_base_prices(codes):
-    """네이버 모바일 basic API에서 공식 기준가(전일 종가 또는 권리락 기준가) 산출"""
     code_list = list(dict.fromkeys(_norm_code(c) for c in codes if c))
 
     def _one(cd):
@@ -1114,7 +1150,7 @@ def _fchart_daily_df(code, start_date, today_str):
             days = 430
         count = max(60, int(days * 0.75) + 40)
     else:
-        count = 3000  # 약 12년
+        count = 3000
     bars = _fetch_fchart_bars(code, count, timeout=15)
     if bars is None:
         return None
@@ -1130,7 +1166,6 @@ def _fchart_daily_df(code, start_date, today_str):
 
 
 def _fetch_daily_ohlcv(code, start_date=None, today_str=None, require_last=None, prefer_fchart=False):
-    """당일 봉 제외 일봉. require_last(직전 거래일)까지 없으면 다른 소스로 자동 폴백."""
     order = [("FCHART", _fchart_daily_df), ("FDR", _fdr_daily_df)] if prefer_fchart else [("FDR", _fdr_daily_df), ("FCHART", _fchart_daily_df)]
     best, best_src, got_any = None, "FAIL", False
     for src, fn in order:
@@ -1232,7 +1267,6 @@ def _is_excluded_name(nm):
 
 
 def _fetch_naver_market_cap_fallback(market, tracked_codes, etf_codes):
-    """네이버 모바일 시총 JSON API 우선 조회, 실패 시 PC HTML 폴백"""
     seen, rows = set(), []
     for page in range(1, 9):
         res = _http_get(f"https://m.stock.naver.com/api/stocks/marketValue/{market}?page={page}&pageSize=100", kind="mobile", timeout=10)
@@ -1371,7 +1405,6 @@ def build_universe(state):
     if "InTop200" not in combined.columns:
         combined["InTop200"] = True
 
-    # 모바일 basic API 기준가: 1회 확보 후 state 캐시 (실패 3회 종목은 당일 재시도 중단)
     bp_cache = state.setdefault("base_prices", {})
     bp_fail = state.setdefault("base_price_fail", {})
     missing_bp = [cd for cd in combined["Code"].tolist() if cd not in bp_cache and bp_fail.get(cd, 0) < 3]
@@ -1384,7 +1417,6 @@ def build_universe(state):
 
 
 def sync_live_quotes(state, universe_df):
-    """기준선 계산이 끝난 뒤 시세를 수집해 '수집 시각'과 RVOL 경과비율을 일치시킨다."""
     today = state["date"]
     combined = universe_df.copy()
     quotes = fetch_naver_intraday_quotes(combined["Code"].tolist(), today)
@@ -1401,7 +1433,6 @@ def sync_live_quotes(state, universe_df):
     ss_txt = f" | 삼성전자 {ss['ChagesRatio']:+.2f}%" if ss else ""
     print(f"실시간 시세 동기화: {len(quotes)}/{len(combined)}종목 (TOP 커버리지 {coverage:.1%}){ss_txt}")
 
-    # 실시간 지수 (fchart 지수 직접 → 실패 시 ETF 등락률 근사)
     idx_base = state.get("index_base", {})
     idx_live_map, idx_chg_map = {}, {}
     if idx_base.get("valid"):
@@ -1440,7 +1471,6 @@ def _need_full_hist_refresh(code, today_str, last_refreshed_str, cached_hist_low
         if bdays < n:
             return False
         if bdays < n * 2:
-            # n~2n 영업일 구간: 코드별로 분산해 특정 날 전체 재조회가 몰리지 않게 함
             today_ord = len(pd.bdate_range("2020-01-01", d2))
             return (_code_bucket(code) % n) == (today_ord % n)
         return True
@@ -1449,7 +1479,6 @@ def _need_full_hist_refresh(code, today_str, last_refreshed_str, cached_hist_low
 
 
 def _calc_lite_levels(hist, src):
-    """신규상장(MIN_HIST_BARS 미만): 급락·거래량 기본 경보용 최소 기준선"""
     c = hist["Close"].astype(float)
     h = hist["High"].astype(float)
     l = hist["Low"].astype(float)
@@ -1531,7 +1560,6 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
         avg_vol_20 = float(v.tail(20).mean())
         adv20 = float(amt.tail(20).mean())
 
-        # 스윙 전저점(좌우 10봉 피벗, 최근 3봉 제외)
         w = CONFIG["PIVOT_WINDOW_DAYS"]
         recent_150 = l.tail(150).iloc[:-3].values
         pivots_10 = []
@@ -1542,7 +1570,6 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
         below_10 = [p for p in pivots_10 if p < prev_close * 0.99]
         prev_low = max(below_10) if below_10 else 0.0
 
-        # 스윕 대상 전저점(좌우 5봉 피벗, 이후 미훼손 + 8% 이상 반등 이력)
         l_120 = l.tail(120).values
         h_120 = h.tail(120).values
         sweep_pl_candidates = []
@@ -1565,8 +1592,6 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
         clear_r_20 = bool((c.tail(20) <= r_s.tail(20)).all())
         ma_base_ok = (below_120_cnt >= 32) and clear_r_20
 
-        # 일목균형표 (선행 26 = 현재 봉 포함 26번째 → 25봉 시프트, TradingView/HTS 기본값과 동일)
-        # hist는 '어제'까지이므로 오늘 구름 = 25봉 전 값 = raw_top.iloc[-25], 과거 봉 j의 구름 = raw_top.shift(25)[j]
         tenkan_s = (h.rolling(9).max() + l.rolling(9).min()) / 2.0
         kijun_s = (h.rolling(26).max() + l.rolling(26).min()) / 2.0
         span_a = (tenkan_s + kijun_s) / 2.0
@@ -1579,7 +1604,6 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
 
         pct_chg_s = c.pct_change() * 100.0
 
-        # 기준봉 (D-2 ~ D-10, 20일 평균 거래량 3배 + 대금 + 양봉 + CLV, 이후 종가가 중심값 위 유지)
         min_b_pct = 5.0 if market_type == "KOSPI" else 7.0
         candle_b = None
         for offset in range(2, 11):
@@ -1591,7 +1615,7 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
             b_prev_c = float(c.iloc[idx - 1])
             b_avg_v20 = float(v.iloc[idx - 20: idx].mean())
             if b_prev_c <= 0 or b_avg_v20 <= 0:
-                continue  # 거래정지 직후 재개 등 평균거래량 0 → 3배 조건이 무의미해지는 오탐 차단
+                continue
             b_chg = ((b_c - b_prev_c) / b_prev_c) * 100.0
             b_clv = ((b_c - b_l) / (b_h - b_l)) if b_h > b_l else 0.5
             if (
@@ -1607,7 +1631,6 @@ def _calc_single_stock_levels(code, market_type, idx_closes_map, cached_hist_low
                     candle_b = {"open": b_o, "close": b_c, "high": b_h, "mid": b_mid, "vol": b_v}
                     break
 
-        # RS 라인: 날짜 정렬(지수 결측·종목 거래정지일 자동 제외) 후 정확히 직전 120거래일과 비교
         rs_valid, max_rs_120, rs_20_ago, rs_new_10d = False, 0.0, 0.0, False
         if idx_closes_map:
             idx_s = pd.Series(idx_closes_map, dtype=float)
@@ -1767,7 +1790,7 @@ def ensure_daily_levels(state, df):
 # 후속 트리거 (#4·#6·#7)
 # ======================================================================
 def evaluate_follow_up_setups(ctx, closing_mode=False):
-    """장중: 무효화 + 진입 트리거 / 마감(closing_mode): 확정 종가 기준 무효화만 수행(지연 실행 누락 방지)."""
+    """장중: 무효화 + 진입 트리거 / 마감(closing_mode): 확정 종가 기준 무효화만 수행."""
     state = ctx["state"]
     setups = state.get("active_setups", {})
     if not setups:
@@ -1834,19 +1857,27 @@ def evaluate_follow_up_setups(ctx, closing_mode=False):
             continue
 
         trigger_reason = None
+        entry_stop = float(st["stop_price"])
+        entry_target = float(st["target_price"])
+
         if sig_id == "NEW_4" and hhmm >= sched["after_30m"]:
             ref_pc = snap["ref_prev_close"]
             if c > ma20 and c > o and c > ref_pc:
                 trigger_reason = f"20일선({int(ma20):,}원) 위 양봉 전환 및 전일 종가({int(ref_pc):,}원) 돌파 확인"
+                entry_target = max(entry_target, c * 1.06)
             elif h > lv["prev_high"] and c > ma20:
                 trigger_reason = f"20일선({int(ma20):,}원) 지지 속 직전 거래일 고가({int(lv['prev_high']):,}원) 돌파 확인"
-        elif sig_id == "NEW_6":
+                entry_target = max(entry_target, c * 1.06)
+        elif sig_id == "NEW_6" and hhmm >= sched["after_30m"]:
             idx_chg = ctx["idx_chg_by_mkt"].get(market_type) if ctx["idx_valid"] else None
-            if idx_chg is not None and idx_chg >= 0.3 and h > st["setup_high"] and c > o:
+            if idx_chg is not None and idx_chg >= 0.3 and c > st["setup_high"] and c > o:
                 trigger_reason = f"시장 지수 반등({idx_chg:+.2f}%)과 함께 급락일 고가({int(st['setup_high']):,}원) 돌파"
-        elif sig_id == "NEW_7":
-            if st["setup_hh120"] > 0 and h > st["setup_hh120"] and rvol >= 150.0:
+                entry_target = max(entry_target, c * 1.08)
+        elif sig_id == "NEW_7" and hhmm >= sched["after_30m"]:
+            if st["setup_hh120"] > 0 and c > st["setup_hh120"] and c > o and rvol >= 150.0:
                 trigger_reason = f"거래량({rvol:,.0f}%)을 동반해 120일 신고가({int(st['setup_hh120']):,}원) 돌파"
+                entry_stop = max(entry_stop, st["setup_hh120"] * 0.985)
+                entry_target = max(entry_target, c * 1.12)
 
         if trigger_reason:
             ok = send_individual_card(
@@ -1855,7 +1886,7 @@ def evaluate_follow_up_setups(ctx, closing_mode=False):
                 meaning=f"{created} 포착된 주도주 후보가 실제 매수 진입 조건을 충족했습니다.",
                 action_guide=(
                     f"• **발동 조건:** {trigger_reason}\n"
-                    f"• **손절 / 목표:** 손절 `{int(st['stop_price']):,}원` / 1차 목표 `{int(st['target_price']):,}원`"
+                    f"• **손절 / 목표:** 손절 `{int(entry_stop):,}원` / 1차 목표 `{int(entry_target):,}원`"
                 ),
                 color=3066993,
                 fields=[
@@ -1869,7 +1900,7 @@ def evaluate_follow_up_setups(ctx, closing_mode=False):
                 append_signal_csv(
                     date_str=today, code=code, name=name, market=market_type,
                     sig_id=f"{sig_id}T", sig_label=f"{sig_label}(진입)",
-                    entry_price=c, stop_price=st["stop_price"], target_price=st["target_price"],
+                    entry_price=c, stop_price=entry_stop, target_price=entry_target,
                 )
                 sent += 1
                 _checkpoint(state)
@@ -2105,6 +2136,7 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
                     state, code, name, market_type, "NEW_1", "1.스윕리클레임",
                     entry_price=c, stop_price=l, target_price=target_1,
                     buy_zone=f"{int(pl):,}~{int(c):,}원",
+                    log_csv=True,
                 )
                 ctx["sent_count"] += 1
                 _checkpoint(state)
@@ -2137,19 +2169,24 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
         and rvol >= 180.0
         and amt >= CONFIG["BREAKOUT_MIN_AMOUNT_KRW"]
     )
-    target_23 = lv["hh120"] if lv["hh120"] > c * 1.05 else max(lv["hh240"], c * 1.15)
+    stop_2 = _calc_breakout_stop(c, r_line)
+    stop_3 = _calc_breakout_stop(c, top_cloud)
+    stop_23 = _calc_breakout_stop(c, min(r_line, top_cloud))
+    target_2 = _calc_breakout_target(c, stop_2, lv["hh120"], lv["hh240"])
+    target_3 = _calc_breakout_target(c, stop_3, lv["hh120"], lv["hh240"])
+    target_23 = _calc_breakout_target(c, stop_23, lv["hh120"], lv["hh240"])
+
     ok2 = cond_2 and can_fire_cooldown(state, code, "NEW_2_MABREAK")
     ok3 = cond_3 and can_fire_cooldown(state, code, "NEW_3_CLOUD")
 
     if ok2 and ok3:
-        stop_23 = min(r_line, top_cloud) * 0.99
         sent_ok = send_individual_card(
             webhook_url, market_type,
             title=f"⚔️ [이중 돌파: 이평선+구름대] {name} ({code})",
             meaning="장기 저항선(60·120일선)과 일목균형표 구름대 상단을 거래량을 동반해 동시에 돌파한 강력한 추세 전환 시그널입니다.",
             action_guide=(
                 "• **진입:** 장 마감 40분 전에도 돌파선 위 유지 시 **1/3 진입**, 나머지는 1~3일 내 돌파선 리테스트 때 분할\n"
-                f"• **손절:** 종가 기준 돌파선(**{int(stop_23):,}원**) 재이탈 또는 돌파일 저가 이탈 시 손절\n"
+                f"• **손절:** 종가 기준 손절가(**{int(stop_23):,}원**, 돌파선 -1.5% 또는 -7% 중 높은 값) 이탈 시 손절\n"
                 f"• **목표:** 1차 목표(**{int(target_23):,}원**) 절반 익절 후 나머지는 20일선 이탈까지 보유"
             ),
             color=15844367,
@@ -2164,14 +2201,16 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
             commit_cooldown(state, code, "NEW_2_MABREAK")
             record_today_signal(
                 state, code, name, market_type, "NEW_2", "2.이평돌파",
-                entry_price=c, stop_price=r_line * 0.99, target_price=target_23,
+                entry_price=c, stop_price=stop_23, target_price=target_23,
                 buy_zone=f"{int(r_line):,}~{int(c):,}원",
+                log_csv=True,
             )
             commit_cooldown(state, code, "NEW_3_CLOUD")
             record_today_signal(
                 state, code, name, market_type, "NEW_3", "3.구름돌파",
-                entry_price=c, stop_price=top_cloud * 0.99, target_price=target_23,
+                entry_price=c, stop_price=stop_23, target_price=target_23,
                 buy_zone=f"{int(top_cloud):,}~{int(c):,}원",
+                log_csv=True,
             )
             ctx["sent_count"] += 1
             _checkpoint(state)
@@ -2182,14 +2221,14 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
             meaning=f"오랜 기간 저항으로 작용하던 60·120일선(**{int(r_line):,}원**)을 거래량을 실어 처음 뚫어낸 추세 전환 초입 시그널입니다.",
             action_guide=(
                 f"• **진입:** 장 마감 40분 전에도 **{int(r_line):,}원** 위 유지 시 **1/3 진입**, 나머지는 1~3일 내 리테스트 때 분할\n"
-                f"• **손절:** 종가 기준 돌파선(**{int(r_line * 0.99):,}원**) 재이탈 또는 돌파일 저가 이탈 시 손절\n"
-                f"• **목표:** 1차 목표(**{int(target_23):,}원**) 절반 익절 후 20일선 이탈까지 추세 추종"
+                f"• **손절:** 종가 기준 손절가(**{int(stop_2):,}원**, 돌파선 -1.5% 또는 -7% 중 높은 값) 이탈 시 손절\n"
+                f"• **목표:** 1차 목표(**{int(target_2):,}원**) 절반 익절 후 20일선 이탈까지 추세 추종"
             ),
             color=3066993,
             fields=[
                 {"name": "현재가 (등락률)", "value": f"**{int(c):,}원** (`{chg:+.2f}%`)", "inline": True},
                 {"name": "RVOL / 거래대금", "value": f"{rvol:,.0f}% / {amount_uk:,}억", "inline": True},
-                {"name": "손절 / 1차목표", "value": f"{int(r_line * 0.99):,} / {int(target_23):,}원", "inline": True},
+                {"name": "손절 / 1차목표", "value": f"{int(stop_2):,} / {int(target_2):,}원", "inline": True},
             ],
             mention=True,
         )
@@ -2197,8 +2236,9 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
             commit_cooldown(state, code, "NEW_2_MABREAK")
             record_today_signal(
                 state, code, name, market_type, "NEW_2", "2.이평돌파",
-                entry_price=c, stop_price=r_line * 0.99, target_price=target_23,
+                entry_price=c, stop_price=stop_2, target_price=target_2,
                 buy_zone=f"{int(r_line):,}~{int(c):,}원",
+                log_csv=True,
             )
             ctx["sent_count"] += 1
             _checkpoint(state)
@@ -2209,14 +2249,14 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
             meaning=f"일목균형표 구름대 상단(**{int(top_cloud):,}원**)을 첫 돌파하고 전환선≥기준선·후행스팬 주가 위 조건까지 충족한 상승 진입 신호입니다.",
             action_guide=(
                 f"• **진입:** 종가가 구름대 상단(**{int(top_cloud):,}원**) 위로 확정될 때 종가 매수 또는 익일 리테스트 진입\n"
-                f"• **손절:** 종가 기준 구름대 안으로 재진입(**{int(top_cloud * 0.99):,}원** 하회) 시 손절\n"
-                f"• **목표 / 청산:** 1차 목표(**{int(target_23):,}원**) / 일목 기준선(**{int(k_today):,}원**) 이탈까지 보유"
+                f"• **손절:** 종가 기준 손절가(**{int(stop_3):,}원**, 돌파선 -1.5% 또는 -7% 중 높은 값) 이탈 시 손절\n"
+                f"• **목표 / 청산:** 1차 목표(**{int(target_3):,}원**) / 일목 기준선(**{int(k_today):,}원**) 이탈까지 보유"
             ),
             color=1752220,
             fields=[
                 {"name": "현재가 (등락률)", "value": f"**{int(c):,}원** (`{chg:+.2f}%`)", "inline": True},
                 {"name": "RVOL / 거래대금", "value": f"{rvol:,.0f}% / {amount_uk:,}억", "inline": True},
-                {"name": "손절 / 1차목표", "value": f"{int(top_cloud * 0.99):,} / {int(target_23):,}원", "inline": True},
+                {"name": "손절 / 1차목표", "value": f"{int(stop_3):,} / {int(target_3):,}원", "inline": True},
             ],
             mention=True,
         )
@@ -2224,19 +2264,20 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
             commit_cooldown(state, code, "NEW_3_CLOUD")
             record_today_signal(
                 state, code, name, market_type, "NEW_3", "3.구름돌파",
-                entry_price=c, stop_price=top_cloud * 0.99, target_price=target_23,
+                entry_price=c, stop_price=stop_3, target_price=target_3,
                 buy_zone=f"{int(top_cloud):,}~{int(c):,}원",
+                log_csv=True,
             )
             ctx["sent_count"] += 1
             _checkpoint(state)
 
-    # --- [신규 4] 정배열 20일선 첫 눌림 ---
+    # --- [신규 4] 정배열 20일선 첫 눌림 (준비 신호: 트리거 발동 시 CSV 기록) ---
     dd_from_hh20 = ((c / hh20) - 1.0) * 100.0 if hh20 > 0 else 0.0
     if (
         ma20 > ma60 > ma120
         and ma20 > lv["ma20_5"]
         and ma60 > lv["ma60_10"]
-        and lv["hh19"] >= lv["hh60"]          # 최근 19봉 고점이 60일 고점 (기존 abs(hh20-hh60)<1 과 동치·명확화)
+        and lv["hh19"] >= lv["hh60"]
         and -12.0 <= dd_from_hh20 <= -4.0
         and l <= ma20 * 1.01
         and c >= ma20 * 0.985
@@ -2270,6 +2311,7 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
                 state, code, name, market_type, "NEW_4", "4.20일선눌림",
                 entry_price=c, stop_price=ma20 * 0.97, target_price=hh20,
                 buy_zone=f"{int(ma20 * 0.99):,}~{int(ma20 * 1.01):,}원",
+                log_csv=False,
             )
             register_active_setup(
                 state, code, name, market_type, "NEW_4", "4.20일선눌림",
@@ -2314,6 +2356,7 @@ def _run_quant_signals(ctx, code, name, market_type, lv, snap, amount_uk):
                     state, code, name, market_type, "NEW_5", "5.기준봉중심눌림",
                     entry_price=c, stop_price=cb["open"], target_price=cb["high"],
                     buy_zone=f"{int(mid):,}~{int(mid * 1.02):,}원",
+                    log_csv=True,
                 )
                 ctx["sent_count"] += 1
                 _checkpoint(state)
@@ -2327,7 +2370,7 @@ def _collect_batch_candidates(ctx, code, name, market_type, lv, snap, amount_uk,
     chg, clv, rvol, amt = snap["chg"], snap["clv"], snap["rvol"], snap["amt"]
     ma20, ma60 = snap["ma20"], snap["ma60"]
 
-    # #6 지수 급락일 역행 강세 (같은 날 오전 배치에 이미 실린 종목은 오후 배치에서 제외)
+    # #6 지수 급락일 역행 강세
     if (
         idx_chg <= -1.5
         and 2.0 <= chg < 15.0
@@ -2345,7 +2388,7 @@ def _collect_batch_candidates(ctx, code, name, market_type, lv, snap, amount_uk,
             "excess": chg - idx_chg, "rvol": rvol, "amount_uk": amount_uk,
         })
 
-    # #7 RS 라인 120일 신고가 선행
+    # #7 RS 라인 120일 신고가 선행 (당일 양봉 + 상승 + 캔들 상단 + 거래량 동반 필수)
     rs_today = snap["rs_today"]
     if (
         lv.get("rs_valid")
@@ -2354,6 +2397,10 @@ def _collect_batch_candidates(ctx, code, name, market_type, lv, snap, amount_uk,
         and rs_today > lv["max_rs_120"]
         and not lv["rs_new_10d"]
         and (0.90 * lv["hh120"]) <= c < lv["hh120"]
+        and c > o
+        and chg > 0.0
+        and clv >= 0.5
+        and rvol >= 120.0
         and c > ma60
         and ma60 >= lv["ma60_10"]
     ):
@@ -2382,18 +2429,16 @@ def _process_stock(ctx, row):
     is_lite = bool(lv.get("lite"))
     lv_prev_close = _fnum(lv.get("prev_close"))
 
-    # 가격 기준 불일치(분할·병합·감자·권리락 수정주가 미반영) → 캐시 폐기 후 fchart(네이버 수정주가 기준)로 재계산
     naver_prev = _row_float(row, "NaverPrevClose")
     if naver_prev > 0 and lv_prev_close > 0 and abs(naver_prev - lv_prev_close) / lv_prev_close > CONFIG["PRICE_BASIS_MISMATCH_PCT"] / 100.0:
         for key in ("hist_lows", "hist_low_dates", "hist_low_refs", "levels"):
             state.get(key, {}).pop(code, None)
         retries = state.setdefault("level_retries", {})
         retries[code] = retries.get(code, 0) + 1
-        state.setdefault("level_src_override", {})[code] = state["date"]  # 이 날짜부터 20일간 fchart 일봉 우선
+        state.setdefault("level_src_override", {})[code] = state["date"]
         ctx["basis_mismatch"].append(f"{name}({code}) 일봉 {int(lv_prev_close):,} vs 네이버 {int(naver_prev):,}")
         return
 
-    # 기준가: 1순위 basic API(일봉 전일종가 2.5% 이내 또는 네이버 전일종가와 0.5% 일치 → 권리락·배당락 기준가 허용)
     api_base_p = _fnum(ctx["base_prices"].get(code))
     listing_close = _row_float(row, "ListingClose")
     api_confirmed = api_base_p > 0 and naver_prev > 0 and abs(api_base_p - naver_prev) / naver_prev <= 0.005
@@ -2509,6 +2554,7 @@ def send_batch_6(ctx, slot_6):
             state, item["code"], item["name"], item["market"], "NEW_6", "6.지수역행강세",
             entry_price=item["c"], stop_price=item["l"], target_price=item["h"] * 1.08,
             buy_zone=f"{int(item['h']):,}원 돌파 시",
+            log_csv=False,
         )
         register_active_setup(
             state, item["code"], item["name"], item["market"], "NEW_6", "6.지수역행강세",
@@ -2562,6 +2608,7 @@ def send_batch_7(ctx):
             state, item["code"], item["name"], item["market"], "NEW_7", "7.RS신고가선행",
             entry_price=item["c"], stop_price=item["ma20"], target_price=item["hh120"],
             buy_zone=f"20일선({int(item['ma20']):,}원) 눌림 or {int(item['hh120']):,}원 돌파",
+            log_csv=False,
         )
         register_active_setup(
             state, item["code"], item["name"], item["market"], "NEW_7", "7.RS신고가선행",
@@ -2573,7 +2620,6 @@ def send_batch_7(ctx):
 
 
 def _weekly_summary_due(state):
-    """금요일 발송. 금요일이 휴장이면 다음 주 첫 거래일에 지난주 분을 보충 발송."""
     today_dt = datetime.strptime(state["date"], "%Y-%m-%d")
     iso = today_dt.isocalendar()
     cur_key = f"{iso[0]}-W{iso[1]:02d}"
@@ -2618,22 +2664,27 @@ def send_closing_briefing(ctx):
                 pl = lv["sweep_pl"]
                 ok = (pl > 0 and pl * 0.97 <= l < pl and c >= pl * 1.005 and c > o and clv >= 0.6)
                 recalc["stop"] = l
-                recalc["target"] = snap["ma20"] if snap["ma20"] > c * 1.03 else max(snap["hh20"], lv["hh60"])
+                raw_t1 = snap["ma20"] if snap["ma20"] > c * 1.03 else max(snap["hh20"], lv["hh60"])
+                recalc["target"] = max(raw_t1, c * 1.08)
                 recalc["buy_zone"] = f"{int(pl):,}~{int(c):,}원"
             elif sig_id == "NEW_2":
                 r_line = max(snap["ma60"], snap["ma120"])
                 ok = (c > r_line * 1.01)
-                recalc["stop"] = r_line * 0.99
-                recalc["target"] = lv["hh120"] if lv["hh120"] > c * 1.05 else max(lv["hh240"], c * 1.15)
+                stop_p = _calc_breakout_stop(c, r_line)
+                recalc["stop"] = stop_p
+                recalc["target"] = _calc_breakout_target(c, stop_p, lv["hh120"], lv["hh240"])
                 recalc["buy_zone"] = f"{int(r_line):,}~{int(c):,}원"
+                recalc["breakout_line"] = r_line
             elif sig_id == "NEW_3":
                 top_c = lv["ichimoku_top"]
                 t_val = (max(lv["hh8"], h) + min(lv["ll8"], l)) / 2.0
                 k_val = (max(lv["hh25"], h) + min(lv["ll25"], l)) / 2.0
                 ok = (top_c > 0 and c > top_c * 1.01 and t_val >= k_val and c > lv["c_25_ago"])
-                recalc["stop"] = top_c * 0.99
-                recalc["target"] = lv["hh120"] if lv["hh120"] > c * 1.05 else max(lv["hh240"], c * 1.15)
+                stop_p = _calc_breakout_stop(c, top_c)
+                recalc["stop"] = stop_p
+                recalc["target"] = _calc_breakout_target(c, stop_p, lv["hh120"], lv["hh240"])
                 recalc["buy_zone"] = f"{int(top_c):,}~{int(c):,}원"
+                recalc["breakout_line"] = top_c
             elif sig_id == "NEW_4":
                 ok = (c >= snap["ma20"] * 0.985 and chg > -5.0 and snap["rvol"] <= 120.0)
                 recalc["stop"] = snap["ma20"] * 0.97
@@ -2654,7 +2705,14 @@ def send_closing_briefing(ctx):
             elif sig_id == "NEW_7":
                 if not idx_valid:
                     continue
-                ok = (snap["rs_today"] > lv["max_rs_120"] and c < lv["hh120"] and c > snap["ma60"])
+                ok = (
+                    snap["rs_today"] > lv["max_rs_120"]
+                    and c < lv["hh120"]
+                    and c > o
+                    and chg > 0.0
+                    and clv >= 0.5
+                    and c > snap["ma60"]
+                )
                 recalc["stop"] = snap["ma20"]
                 recalc["target"] = lv["hh120"]
                 recalc["buy_zone"] = f"20일선({int(snap['ma20']):,}원) 눌림 or {int(lv['hh120']):,}원 돌파"
@@ -2663,6 +2721,16 @@ def send_closing_briefing(ctx):
 
         if not valid_sigs:
             continue
+
+        ids = {s for s, _ in valid_sigs}
+        if {"NEW_2", "NEW_3"} <= ids:
+            line = min(m["breakout_line"] for s, m in valid_sigs if s in ("NEW_2", "NEW_3"))
+            sp = _calc_breakout_stop(c, line)
+            tp = _calc_breakout_target(c, sp, lv["hh120"], lv["hh240"])
+            for s, m in valid_sigs:
+                if s in ("NEW_2", "NEW_3"):
+                    m["stop"], m["target"], m["breakout_line"] = sp, tp, line
+
         closing_validated_map[code] = {sid: meta for sid, meta in valid_sigs}
 
         valid_sigs.sort(key=lambda x: base_scores.get(x[0], 0), reverse=True)
@@ -2688,6 +2756,9 @@ def send_closing_briefing(ctx):
             score += 10
         if chg >= 12.0 or chg_5d >= 25.0:
             score -= 15
+        b_line = _fnum(top_meta.get("breakout_line"))
+        if b_line > 0 and ((c / b_line) - 1.0) * 100.0 > 10.0:
+            score -= 10
 
         scored_list.append({
             "code": code, "name": info["name"], "market": info["market"], "score": score,
@@ -2696,9 +2767,8 @@ def send_closing_briefing(ctx):
             "buy_zone": top_meta["buy_zone"], "stop": stop_p, "target": target_p, "rr": rr,
         })
 
-    sync_closing_csv_targets(state["date"], closing_validated_map)
+    sync_closing_csv_targets(state["date"], closing_validated_map, live_snapshots)
 
-    # 당일 생성된 후속 추적 세팅: 확정 종가 재검증 통과분만 유지
     setups = state.get("active_setups", {})
     for key, st in list(setups.items()):
         if st.get("created_date") != state["date"]:
@@ -2812,7 +2882,7 @@ def main():
         _checkpoint(state)
 
         df, idx_valid, idx_live_map, idx_chg_map, quote_dt, coverage = sync_live_quotes(state, universe_df)
-        hhmm = quote_dt.hour * 100 + quote_dt.minute  # 모든 시간 판정은 '시세 수집 시각' 기준
+        hhmm = quote_dt.hour * 100 + quote_dt.minute
         is_intraday = hhmm < sched["closing_check"]
         empirical_curve = _load_empirical_volume_curve() if sched["total_min"] == 390.0 else None
         elapsed_ratio = get_market_elapsed_ratio(sched, quote_dt, empirical_curve)
@@ -2859,7 +2929,6 @@ def main():
         if ctx["basis_mismatch"]:
             print(f"수정주가/가격기준 불일치 감지 → fchart 재계산 예약: {ctx['basis_mismatch'][:5]}")
 
-        # 장중 누적 거래량 곡선 관측치 기록 (정규장 + 커버리지 충족 시)
         top_codes = set(df.loc[df["InTop200"].astype(bool), "Code"])
         curve_den = sum(1 for cd in top_codes if state["levels"].get(cd) and not state["levels"][cd].get("lite"))
         curve_cov = (ctx["curve_n"] / curve_den) if curve_den else 0.0
@@ -2867,18 +2936,15 @@ def main():
         if curve_ok and is_intraday and hhmm < sched["close_hhmm"]:
             state["volume_curve_log"][f"{hhmm:04d}"] = {"v": round(ctx["curve_v"], 0), "b": round(ctx["curve_b"], 2), "n": ctx["curve_n"]}
 
-        # 기본 경보 일괄 발송
         if is_intraday and ctx["basic_alerts"]:
             ctx["sent_count"] += flush_basic_alerts(webhook_url, state, ctx["basic_alerts"])
 
-        # 후속 트리거 (장중: 트리거+무효화 / 마감: 확정 종가 무효화)
         closing_ready = (not is_intraday) and coverage >= CONFIG["MIN_QUOTE_COVERAGE"]
         if is_intraday:
             ctx["sent_count"] += evaluate_follow_up_setups(ctx, closing_mode=False)
         elif closing_ready:
             ctx["sent_count"] += evaluate_follow_up_setups(ctx, closing_mode=True)
 
-        # 정시 배치 (#6 · #7) — 지연 실행 대비 마감 후 catchup_end까지 확정 종가로 캐치업
         slot_6 = None
         if hhmm_add(sched["open_hhmm"], 120) <= hhmm < hhmm_add(sched["open_hhmm"], 240):
             slot_6 = "BATCH_6_MORNING"
@@ -2889,7 +2955,6 @@ def main():
         if hhmm_add(sched["close_hhmm"], -40) <= hhmm < sched["catchup_end"] and (is_intraday or closing_ready):
             ctx["sent_count"] += send_batch_7(ctx)
 
-        # 마감 확정 처리 (커버리지 미달이면 다음 마감 실행으로 이월)
         if not is_intraday:
             if not closing_ready:
                 print(f"경고: 시세 커버리지 {coverage:.1%} < {CONFIG['MIN_QUOTE_COVERAGE']:.0%} → 마감 브리핑·성과 집계를 다음 실행으로 이월합니다.")
