@@ -3443,6 +3443,11 @@
   ],
   "003380": [
    "VOL_SURGE"
+  ],
+  "MARKET": [
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ]
  },
  "cooldowns": {
@@ -23594,5 +23599,5 @@
   "fail_cnt": 0,
   "corp_action_cnt": 0
  },
- "weekly_sent_week": ""
+ "weekly_sent_week": "2026-W49"
 }
