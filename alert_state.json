@@ -3563,7 +3563,10 @@
    "PREV_LOW"
   ],
   "MARKET": [
-   "BATCH_6_MORNING"
+   "BATCH_6_MORNING",
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ],
   "218410": [
    "NEW_6_DEFIANT"
@@ -6869,19 +6872,6 @@
   ]
  },
  "active_setups": {
-  "092870:NEW_7": {
-   "code": "092870",
-   "name": "엑시콘",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_7",
-   "sig_label": "7.RS신고가선행",
-   "created_date": "2026-12-04",
-   "setup_high": 74700.0,
-   "setup_low": 60300.0,
-   "setup_hh120": 68000.0,
-   "stop_price": 55357.5,
-   "target_price": 68000.0
-  },
   "218410:NEW_6": {
    "code": "218410",
    "name": "RFHIC",
@@ -6889,11 +6879,11 @@
    "sig_id": "NEW_6",
    "sig_label": "6.지수역행강세",
    "created_date": "2026-12-11",
-   "setup_high": 71500.0,
+   "setup_high": 72100.0,
    "setup_low": 63100.0,
    "setup_hh120": 77500.0,
    "stop_price": 63100.0,
-   "target_price": 77220.0
+   "target_price": 77868.0
   },
   "050890:NEW_6": {
    "code": "050890",
@@ -6907,19 +6897,6 @@
    "setup_hh120": 12870.0,
    "stop_price": 9250.0,
    "target_price": 11134.800000000001
-  },
-  "058610:NEW_6": {
-   "code": "058610",
-   "name": "에스피지",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-11",
-   "setup_high": 114800.0,
-   "setup_low": 107100.0,
-   "setup_hh120": 123800.0,
-   "stop_price": 107100.0,
-   "target_price": 123984.00000000001
   }
  },
  "trading_dates": [
@@ -23963,5 +23940,5 @@
   "fail_cnt": 0,
   "corp_action_cnt": 0
  },
- "weekly_sent_week": "2026-W49"
+ "weekly_sent_week": "2026-W50"
 }
