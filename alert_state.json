@@ -3262,6 +3262,11 @@
   ],
   "030000": [
    "VOL_SURGE"
+  ],
+  "MARKET": [
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ]
  },
  "cooldowns": {
