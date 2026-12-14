@@ -3219,6 +3219,11 @@
    "v": 130073481.0,
    "b": 247592464.0,
    "n": 396
+  },
+  "1344": {
+   "v": 167044887.0,
+   "b": 247592464.0,
+   "n": 396
   }
  },
  "alerted": {
@@ -3244,6 +3249,18 @@
    "DROP_-5.0"
   ],
   "204270": [
+   "VOL_SURGE"
+  ],
+  "160190": [
+   "DROP_-5.0"
+  ],
+  "005850": [
+   "VOL_SURGE"
+  ],
+  "060250": [
+   "VOL_SURGE"
+  ],
+  "030000": [
    "VOL_SURGE"
   ]
  },
@@ -6397,34 +6414,7 @@
    55100.0
   ]
  },
- "active_setups": {
-  "218410:NEW_6": {
-   "code": "218410",
-   "name": "RFHIC",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-11",
-   "setup_high": 72100.0,
-   "setup_low": 63100.0,
-   "setup_hh120": 77500.0,
-   "stop_price": 63100.0,
-   "target_price": 77868.0
-  },
-  "050890:NEW_6": {
-   "code": "050890",
-   "name": "쏠리드",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-11",
-   "setup_high": 10310.0,
-   "setup_low": 9250.0,
-   "setup_hh120": 12870.0,
-   "stop_price": 9250.0,
-   "target_price": 11134.800000000001
-  }
- },
+ "active_setups": {},
  "trading_dates": [
   "2026-02-10",
   "2026-02-11",
