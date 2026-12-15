@@ -3483,7 +3483,10 @@
   ],
   "MARKET": [
    "BATCH_6_MORNING",
-   "BATCH_6_AFTERNOON"
+   "BATCH_6_AFTERNOON",
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ],
   "125490": [
    "NEW_5_MIDPULL"
@@ -6770,19 +6773,6 @@
   ]
  },
  "active_setups": {
-  "161390:NEW_6": {
-   "code": "161390",
-   "name": "한국타이어앤테크놀로지",
-   "market": "KOSPI",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-15",
-   "setup_high": 64550.0,
-   "setup_low": 61100.0,
-   "setup_hh120": 77600.0,
-   "stop_price": 61100.0,
-   "target_price": 69714.0
-  },
   "443060:NEW_6": {
    "code": "443060",
    "name": "HD현대마린솔루션",
