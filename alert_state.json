@@ -3500,7 +3500,10 @@
    "PREV_LOW"
   ],
   "MARKET": [
-   "BATCH_7_CLOSING_RS"
+   "BATCH_7_CLOSING_RS",
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ]
  },
  "cooldowns": {
@@ -6703,7 +6706,7 @@
    "setup_high": 23950.0,
    "setup_low": 19550.0,
    "setup_hh120": 23000.0,
-   "stop_price": 18081.5,
+   "stop_price": 18084.0,
    "target_price": 23000.0
   }
  },
