@@ -3395,7 +3395,10 @@
   ],
   "MARKET": [
    "BATCH_6_MORNING",
-   "BATCH_6_AFTERNOON"
+   "BATCH_6_AFTERNOON",
+   "CSV_CLOSE_DONE",
+   "VOL_CURVE_SAVED",
+   "BATCH_8_CLOSING"
   ],
   "004170": [
    "NEW_6_DEFIANT"
@@ -6780,10 +6783,10 @@
    "sig_id": "NEW_4",
    "sig_label": "4.20일선눌림",
    "created_date": "2026-12-22",
-   "setup_high": 348000.0,
+   "setup_high": 351500.0,
    "setup_low": 337000.0,
    "setup_hh120": 368000.0,
-   "stop_price": 327496.25,
+   "stop_price": 327690.25,
    "target_price": 368000.0
   },
   "0126Z0:NEW_6": {
@@ -6793,11 +6796,11 @@
    "sig_id": "NEW_6",
    "sig_label": "6.지수역행강세",
    "created_date": "2026-12-22",
-   "setup_high": 400000.0,
+   "setup_high": 404500.0,
    "setup_low": 353500.0,
    "setup_hh120": 472000.0,
    "stop_price": 353500.0,
-   "target_price": 432000.0
+   "target_price": 436860.0
   },
   "004170:NEW_6": {
    "code": "004170",
@@ -6848,7 +6851,7 @@
    "setup_high": 10340.0,
    "setup_low": 9890.0,
    "setup_hh120": 11300.0,
-   "stop_price": 9513.275,
+   "stop_price": 9517.154999999999,
    "target_price": 11300.0
   },
   "087010:NEW_6": {
@@ -6858,11 +6861,11 @@
    "sig_id": "NEW_6",
    "sig_label": "6.지수역행강세",
    "created_date": "2026-12-22",
-   "setup_high": 104200.0,
+   "setup_high": 104700.0,
    "setup_low": 91100.0,
    "setup_hh120": 207000.0,
    "stop_price": 91100.0,
-   "target_price": 112536.00000000001
+   "target_price": 113076.00000000001
   },
   "160190:NEW_6": {
    "code": "160190",
@@ -6889,19 +6892,6 @@
    "setup_hh120": 21500.0,
    "stop_price": 19770.0,
    "target_price": 23652.0
-  },
-  "204270:NEW_6": {
-   "code": "204270",
-   "name": "제이앤티씨",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-22",
-   "setup_high": 24900.0,
-   "setup_low": 23550.0,
-   "setup_hh120": 27800.0,
-   "stop_price": 23550.0,
-   "target_price": 26892.0
   }
  },
  "trading_dates": [
