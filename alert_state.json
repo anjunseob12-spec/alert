@@ -3315,7 +3315,9 @@
    "PREV_LOW"
   ],
   "MARKET": [
-   "BATCH_6_AFTERNOON"
+   "BATCH_6_AFTERNOON",
+   "CSV_CLOSE_DONE",
+   "BATCH_8_CLOSING"
   ],
   "010060": [
    "NEW_6_DEFIANT"
@@ -6616,19 +6618,6 @@
    "setup_hh120": 35800.0,
    "stop_price": 27700.0,
    "target_price": 34776.0
-  },
-  "010060:NEW_6": {
-   "code": "010060",
-   "name": "OCI홀딩스",
-   "market": "KOSPI",
-   "sig_id": "NEW_6",
-   "sig_label": "6.지수역행강세",
-   "created_date": "2026-12-28",
-   "setup_high": 202500.0,
-   "setup_low": 188000.0,
-   "setup_hh120": 303500.0,
-   "stop_price": 188000.0,
-   "target_price": 218700.0
   },
   "068270:NEW_6": {
    "code": "068270",
@@ -23649,5 +23638,5 @@
   "fail_cnt": 0,
   "corp_action_cnt": 0
  },
- "weekly_sent_week": "2026-W51"
+ "weekly_sent_week": "2026-W52"
 }
