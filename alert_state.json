@@ -3263,7 +3263,9 @@
    "PREV_LOW"
   ],
   "MARKET": [
-   "BATCH_7_CLOSING_RS"
+   "BATCH_7_CLOSING_RS",
+   "CSV_CLOSE_DONE",
+   "BATCH_8_CLOSING"
   ],
   "207940": [
    "NEW_7_RS"
@@ -6595,21 +6597,8 @@
    "setup_high": 1612000.0,
    "setup_low": 1480000.0,
    "setup_hh120": 1632337.0,
-   "stop_price": 1412250.0,
+   "stop_price": 1411500.0,
    "target_price": 1632337.0
-  },
-  "476830:NEW_7": {
-   "code": "476830",
-   "name": "알지노믹스",
-   "market": "KOSDAQ",
-   "sig_id": "NEW_7",
-   "sig_label": "7.RS신고가선행",
-   "created_date": "2026-12-30",
-   "setup_high": 38500.0,
-   "setup_low": 33000.0,
-   "setup_hh120": 41350.0,
-   "stop_price": 31585.0,
-   "target_price": 41350.0
   },
   "011200:NEW_7": {
    "code": "011200",
@@ -6621,7 +6610,7 @@
    "setup_high": 24850.0,
    "setup_low": 23650.0,
    "setup_hh120": 25100.0,
-   "stop_price": 23597.5,
+   "stop_price": 23590.0,
    "target_price": 25100.0
   }
  },
